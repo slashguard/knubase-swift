@@ -151,7 +151,7 @@ let package = Package(
     name: "MyFieldApp",
     platforms: [.iOS(.v15), .macOS(.v12)],
     dependencies: [
-        .package(url: "https://github.com/slashguard/knubase-swift.git", from: "0.1.0"),
+        .package(url: "https://github.com/slashguard/knubase-swift.git", from: "0.1.1"),
     ],
     targets: [
         .target(

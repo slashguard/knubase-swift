@@ -23,6 +23,9 @@ public enum KnuBaseSyncConstants {
     /// Default FIFO cap on settled mutation receipts in `InMemorySyncStore`.
     public static let defaultMaxAppliedHistory = 1000
 
+    /// Maximum pull/snapshot pagination pages per sync cycle (loop-DoS guard).
+    public static let maxSyncPaginationPages = 10_000
+
     static let maxPushResponseBytes = 8 * 1024 * 1024
     static let maxPullResponseBytes = 16 * 1024 * 1024
 }
@@ -450,6 +453,11 @@ public func rotateSQLCipherDatabase(
 /// swap never corrupts or removes sidecars of the live database.
 public func atomicSwapSQLiteDatabase(stagingURL: URL, liveURL: URL) throws {
     let fm = FileManager.default
+    let canonicalStaging = canonicalSQLCipherPath(stagingURL)
+    let canonicalLive = canonicalSQLCipherPath(liveURL)
+    guard canonicalStaging != canonicalLive else {
+        throw KnuBaseSyncError.invalidSQLCipherPath("Staging and live SQLite paths must differ: \(canonicalLive)")
+    }
     guard fm.fileExists(atPath: stagingURL.path) else {
         throw KnuBaseSyncError.invalidSQLCipherPath("Staging file does not exist: \(stagingURL.path)")
     }
@@ -701,6 +709,11 @@ public struct SyncPushResponse: Codable, Equatable, Sendable {
         case results
         case serverNow = "server_now"
     }
+
+    public init(results: [SyncPushResult], serverNow: String) {
+        self.results = results
+        self.serverNow = serverNow
+    }
 }
 
 public struct SyncChange: Codable, Equatable, Sendable {
@@ -767,6 +780,26 @@ public struct SyncChange: Codable, Equatable, Sendable {
         self.payload = payload
         self.createdAt = createdAt
     }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.revisionId = try c.decode(Int64.self, forKey: .revisionId)
+        self.txId = try c.decode(Int64.self, forKey: .txId)
+        self.tableName = try c.decode(String.self, forKey: .tableName)
+        self.recordId = try c.decode(String.self, forKey: .recordId)
+        self.naturalKey = try c.decodeIfPresent(String.self, forKey: .naturalKey)
+        let decodedOp = try c.decode(String.self, forKey: .op)
+        self.op = decodedOp
+        self.recordStatus = try c.decodeIfPresent(String.self, forKey: .recordStatus)
+            ?? (decodedOp == "delete" ? "deleted" : "active")
+        self.observedAt = try c.decodeIfPresent(String.self, forKey: .observedAt)
+        self.effectiveObservedAt = try c.decodeIfPresent(String.self, forKey: .effectiveObservedAt)
+        self.clockSkewCorrected = try c.decodeIfPresent(Bool.self, forKey: .clockSkewCorrected)
+        self.sourceDeviceId = try c.decodeIfPresent(String.self, forKey: .sourceDeviceId)
+        self.deviceSeq = try c.decodeIfPresent(Int64.self, forKey: .deviceSeq)
+        self.payload = try c.decodeIfPresent([String: JSONValue].self, forKey: .payload) ?? [:]
+        self.createdAt = try c.decodeIfPresent(String.self, forKey: .createdAt)
+    }
 }
 
 public struct SyncCursor: Codable, Equatable, Sendable {
@@ -830,6 +863,22 @@ public struct SyncPullResponse: Codable, Equatable, Sendable {
         case safeXMin = "safe_xmin"
         case hasMore = "has_more"
     }
+
+    public init(
+        changes: [SyncChange],
+        cursor: String? = nil,
+        nextCursorXID: Int64,
+        nextCursorRev: Int64,
+        safeXMin: Int64,
+        hasMore: Bool
+    ) {
+        self.changes = changes
+        self.cursor = cursor
+        self.nextCursorXID = nextCursorXID
+        self.nextCursorRev = nextCursorRev
+        self.safeXMin = safeXMin
+        self.hasMore = hasMore
+    }
 }
 
 public struct SyncSnapshotRow: Codable, Equatable, Sendable {
@@ -858,6 +907,47 @@ public struct SyncSnapshotRow: Codable, Equatable, Sendable {
         case payload
         case createdAt = "created_at"
     }
+
+    public init(
+        tableName: String,
+        recordId: String,
+        naturalKey: String? = nil,
+        recordStatus: String = "active",
+        revisionId: Int64 = 0,
+        txId: Int64 = 0,
+        effectiveObservedAt: String? = nil,
+        sourceDeviceId: String? = nil,
+        deviceSeq: Int64? = nil,
+        payload: [String: JSONValue] = [:],
+        createdAt: String? = nil
+    ) {
+        self.tableName = tableName
+        self.recordId = recordId
+        self.naturalKey = naturalKey
+        self.recordStatus = recordStatus
+        self.revisionId = revisionId
+        self.txId = txId
+        self.effectiveObservedAt = effectiveObservedAt
+        self.sourceDeviceId = sourceDeviceId
+        self.deviceSeq = deviceSeq
+        self.payload = payload
+        self.createdAt = createdAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.tableName = try c.decode(String.self, forKey: .tableName)
+        self.recordId = try c.decode(String.self, forKey: .recordId)
+        self.naturalKey = try c.decodeIfPresent(String.self, forKey: .naturalKey)
+        self.recordStatus = try c.decodeIfPresent(String.self, forKey: .recordStatus) ?? "active"
+        self.revisionId = try c.decodeIfPresent(Int64.self, forKey: .revisionId) ?? 0
+        self.txId = try c.decodeIfPresent(Int64.self, forKey: .txId) ?? 0
+        self.effectiveObservedAt = try c.decodeIfPresent(String.self, forKey: .effectiveObservedAt)
+        self.sourceDeviceId = try c.decodeIfPresent(String.self, forKey: .sourceDeviceId)
+        self.deviceSeq = try c.decodeIfPresent(Int64.self, forKey: .deviceSeq)
+        self.payload = try c.decodeIfPresent([String: JSONValue].self, forKey: .payload) ?? [:]
+        self.createdAt = try c.decodeIfPresent(String.self, forKey: .createdAt)
+    }
 }
 
 public struct SyncSnapshotWatermark: Codable, Equatable, Sendable {
@@ -869,6 +959,12 @@ public struct SyncSnapshotWatermark: Codable, Equatable, Sendable {
         case cursorXID = "cursor_xid"
         case cursorRev = "cursor_rev"
         case safeXMin = "safe_xmin"
+    }
+
+    public init(cursorXID: Int64, cursorRev: Int64, safeXMin: Int64) {
+        self.cursorXID = cursorXID
+        self.cursorRev = cursorRev
+        self.safeXMin = safeXMin
     }
 }
 
@@ -889,6 +985,24 @@ public struct SyncSnapshotResponse: Codable, Equatable, Sendable {
         case hasMore = "has_more"
         case nextCursor = "next_cursor"
         case serverNow = "server_now"
+    }
+
+    public init(
+        tables: [String],
+        rows: [SyncSnapshotRow],
+        cursor: String,
+        watermark: SyncSnapshotWatermark,
+        hasMore: Bool,
+        nextCursor: String? = nil,
+        serverNow: String
+    ) {
+        self.tables = tables
+        self.rows = rows
+        self.cursor = cursor
+        self.watermark = watermark
+        self.hasMore = hasMore
+        self.nextCursor = nextCursor
+        self.serverNow = serverNow
     }
 }
 
@@ -921,6 +1035,28 @@ public struct SyncReport: Equatable, Sendable {
     public var resynced: Bool = false
     public var safeXMin: Int64 = 0
     public var cursor: SyncCursor = SyncCursor()
+
+    public init(
+        pushed: Int = 0,
+        applied: Int = 0,
+        alreadyApplied: Int = 0,
+        merged: Int = 0,
+        rejected: Int = 0,
+        pulled: Int = 0,
+        resynced: Bool = false,
+        safeXMin: Int64 = 0,
+        cursor: SyncCursor = SyncCursor()
+    ) {
+        self.pushed = pushed
+        self.applied = applied
+        self.alreadyApplied = alreadyApplied
+        self.merged = merged
+        self.rejected = rejected
+        self.pulled = pulled
+        self.resynced = resynced
+        self.safeXMin = safeXMin
+        self.cursor = cursor
+    }
 }
 
 public struct LocalRecord: Equatable, Sendable {
@@ -931,6 +1067,24 @@ public struct LocalRecord: Equatable, Sendable {
     public var payload: [String: JSONValue]
     public var revisionId: Int64
     public var txId: Int64
+
+    public init(
+        table: String,
+        recordId: String,
+        naturalKey: String? = nil,
+        recordStatus: String = "active",
+        payload: [String: JSONValue] = [:],
+        revisionId: Int64 = 0,
+        txId: Int64 = 0
+    ) {
+        self.table = table
+        self.recordId = recordId
+        self.naturalKey = naturalKey
+        self.recordStatus = recordStatus
+        self.payload = payload
+        self.revisionId = revisionId
+        self.txId = txId
+    }
 }
 
 /// Canonical cursor scope key for unfiltered multi-table pulls (K14-07).
@@ -1692,6 +1846,15 @@ private struct ErrorEnvelope: Decodable {
 }
 
 /// Offline-First KnuBase Sync Client for iOS / macOS (`async/await` `URLSession`).
+private func isLoopbackHost(_ host: String?) -> Bool {
+    guard let raw = host?.lowercased() else { return false }
+    let normalized = raw.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+    return normalized == "localhost"
+        || normalized == "127.0.0.1"
+        || normalized == "::1"
+        || normalized.hasSuffix(".localhost")
+}
+
 public actor KnuBaseSyncClient {
     private let baseURLString: String
     private let tenantId: String
@@ -1722,6 +1885,15 @@ public actor KnuBaseSyncClient {
         guard let scheme = config.baseURL.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
             throw KnuBaseSyncError.invalidConfiguration("Unsupported baseURL protocol: \(config.baseURL.absoluteString)")
         }
+        if scheme == "http" && !isLoopbackHost(config.baseURL.host) {
+            throw KnuBaseSyncError.invalidConfiguration(
+                "Cleartext http:// baseURL is only permitted for loopback hosts (localhost, 127.0.0.1, ::1); use https:// for remote endpoints"
+            )
+        }
+        let trimmedTenant = config.tenantId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedTenant.isEmpty else {
+            throw KnuBaseSyncError.invalidConfiguration("tenantId must not be empty")
+        }
         let trimmedDevice = config.deviceId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedDevice.isEmpty else {
             throw KnuBaseSyncError.invalidConfiguration("deviceId must not be empty")
@@ -1742,7 +1914,7 @@ public actor KnuBaseSyncClient {
         }
 
         self.baseURLString = config.baseURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        self.tenantId = config.tenantId
+        self.tenantId = trimmedTenant
         self.deviceId = trimmedDevice
         let trimmedBoot = config.deviceBootId.trimmingCharacters(in: .whitespacesAndNewlines)
         self.deviceBootId = trimmedBoot.isEmpty ? "boot-1" : trimmedBoot
@@ -1995,12 +2167,20 @@ public actor KnuBaseSyncClient {
     ) async throws -> SyncCursor {
         var allChanges: [SyncChange] = []
         var snapshotPageToken: String? = nil
+        var seenSnapshotTokens: Set<String> = []
+        var snapshotPages = 0
         var signedPullCursor: String? = nil
         var watermarkXID: Int64 = 0
         var watermarkRev: Int64 = 0
 
         while true {
             try Task.checkCancellation()
+            snapshotPages += 1
+            if snapshotPages > KnuBaseSyncConstants.maxSyncPaginationPages {
+                throw KnuBaseSyncError.invalidResponse(
+                    "Sync snapshot exceeded maximum page limit (\(KnuBaseSyncConstants.maxSyncPaginationPages))"
+                )
+            }
             let page = try await fetchSyncSnapshot(
                 tables: tables,
                 cursor: snapshotPageToken,
@@ -2039,6 +2219,9 @@ public actor KnuBaseSyncClient {
             guard let next = page.nextCursor, !next.isEmpty else {
                 throw KnuBaseSyncError.invalidResponse("Sync snapshot returned has_more=true without next_cursor")
             }
+            if next == snapshotPageToken || !seenSnapshotTokens.insert(next).inserted {
+                throw KnuBaseSyncError.invalidResponse("Sync snapshot returned has_more=true with non-advancing next_cursor")
+            }
             snapshotPageToken = next
         }
 
@@ -2066,7 +2249,7 @@ public actor KnuBaseSyncClient {
     /// 3. On HTTP `410 Gone`: drains any remaining local outbox FIRST so zero offline scans are
     ///    lost, invokes `onResyncRequired`, and atomically swaps the shadow SQLCipher snapshot.
     public func syncWithResyncRecovery(
-        onResyncRequired: ((_ minValidCursorXID: Int64) async throws -> SyncSnapshot)? = nil
+        onResyncRequired: (@Sendable (_ minValidCursorXID: Int64) async throws -> SyncSnapshot)? = nil
     ) async throws -> SyncReport {
         var report = SyncReport()
 
@@ -2077,9 +2260,17 @@ public actor KnuBaseSyncClient {
         let scope = normalizeSyncCursorScope(table)
         var cursor = try await store.getCursor(scope: scope)
         report.cursor = cursor
+        var pullPages = 0
 
         while true {
             try Task.checkCancellation()
+            pullPages += 1
+            if pullPages > KnuBaseSyncConstants.maxSyncPaginationPages {
+                throw KnuBaseSyncError.invalidResponse(
+                    "Sync pull exceeded maximum page limit (\(KnuBaseSyncConstants.maxSyncPaginationPages))"
+                )
+            }
+            let previousCursor = cursor
             let pullResp: SyncPullResponse
             do {
                 pullResp = try await pull(
@@ -2128,6 +2319,11 @@ public actor KnuBaseSyncClient {
 
             if !pullResp.hasMore {
                 break
+            }
+            if cursor == previousCursor {
+                throw KnuBaseSyncError.invalidResponse(
+                    "Sync pull returned has_more=true without advancing cursor"
+                )
             }
         }
 
