@@ -377,4 +377,277 @@ final class KnuBaseSyncTests: XCTestCase {
         XCTAssertNil(pullCursors[0])
         XCTAssertEqual(pullCursors[1], "kbcur.v1.t1.100.1.sig1")
     }
+
+    @MainActor
+    func testP1_1MainActorCallerCompilesAndRunsSyncWithResyncRecovery() async throws {
+        let baseURL = URL(string: "https://sync.example.test")!
+        SPMMockURLProtocol.handler = { req in
+            let url = req.url!
+            let resp = HTTPURLResponse(
+                url: url,
+                statusCode: 410,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            return (resp, Data("{\"min_valid_cursor_xid\":99}".utf8))
+        }
+
+        let store = InMemorySyncStore()
+        let client = try KnuBaseSyncClient(
+            config: KnuBaseSyncConfig(
+                baseURL: baseURL,
+                tenantId: "t1",
+                deviceId: "main-actor-device",
+                deviceBootId: "boot-1",
+                table: "tools",
+                apiKey: "kb_pub_main_actor"
+            ),
+            store: store,
+            session: makeMockSession()
+        )
+
+        let report = try await client.syncWithResyncRecovery { minValid in
+            SyncSnapshot(
+                changes: [],
+                cursor: SyncCursor(cursorXID: minValid, cursorRev: 0, cursor: "kbcur.v1.t1.99.0.sig")
+            )
+        }
+        XCTAssertTrue(report.resynced)
+        XCTAssertEqual(report.cursor.cursorXID, 99)
+    }
+
+    func testP1_2PublicInitializersForExternalStoreAndResponseModels() {
+        let rec = LocalRecord(
+            table: "tools",
+            recordId: "10000000-0000-0000-0000-000000000001",
+            naturalKey: "NK-1",
+            recordStatus: "active",
+            payload: ["name": .string("Wrench")],
+            revisionId: 42,
+            txId: 77
+        )
+        XCTAssertEqual(rec.table, "tools")
+        XCTAssertEqual(rec.revisionId, 42)
+
+        let pushResp = SyncPushResponse(results: [], serverNow: "2027-01-01T00:00:00Z")
+        XCTAssertEqual(pushResp.serverNow, "2027-01-01T00:00:00Z")
+
+        let pullResp = SyncPullResponse(
+            changes: [],
+            cursor: "kbcur.v1.t1.1.0.sig",
+            nextCursorXID: 1,
+            nextCursorRev: 0,
+            safeXMin: 1,
+            hasMore: false
+        )
+        XCTAssertEqual(pullResp.nextCursorXID, 1)
+
+        let row = SyncSnapshotRow(tableName: "tools", recordId: rec.recordId)
+        XCTAssertEqual(row.recordStatus, "active")
+        XCTAssertEqual(row.revisionId, 0)
+
+        let wm = SyncSnapshotWatermark(cursorXID: 10, cursorRev: 2, safeXMin: 9)
+        let snapResp = SyncSnapshotResponse(
+            tables: ["tools"],
+            rows: [row],
+            cursor: "kbcur.v1.t1.10.2.sig",
+            watermark: wm,
+            hasMore: false,
+            nextCursor: nil,
+            serverNow: "2027-01-01T00:00:00Z"
+        )
+        XCTAssertEqual(snapResp.rows.count, 1)
+
+        let report = SyncReport(pushed: 2, applied: 2, pulled: 1, resynced: false, safeXMin: 10)
+        XCTAssertEqual(report.pushed, 2)
+    }
+
+    func testP1_3NonAdvancingPullAndSnapshotHasMoreFailClosed() async throws {
+        let baseURL = URL(string: "https://sync.example.test")!
+        var pullAttempts = 0
+        var snapshotAttempts = 0
+
+        SPMMockURLProtocol.handler = { req in
+            let url = req.url!
+            let path = URLComponents(url: url, resolvingAgainstBaseURL: false)?.path ?? ""
+            let resp = HTTPURLResponse(
+                url: url,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            if path == "/v1/sync/pull" {
+                pullAttempts += 1
+                return (resp, Data("""
+                {
+                  "changes": [],
+                  "cursor": "kbcur_stuck",
+                  "next_cursor_xid": 0,
+                  "next_cursor_rev": 0,
+                  "safe_xmin": 0,
+                  "has_more": true
+                }
+                """.utf8))
+            }
+            if path == "/v1/sync/snapshot" {
+                snapshotAttempts += 1
+                return (resp, Data("""
+                {
+                  "tables": ["tools"],
+                  "rows": [],
+                  "cursor": "kbcur_snap",
+                  "watermark": {"cursor_xid": 5, "cursor_rev": 1, "safe_xmin": 5},
+                  "has_more": true,
+                  "next_cursor": "stuck_page_token",
+                  "server_now": "2027-01-01T00:00:00Z"
+                }
+                """.utf8))
+            }
+            return (resp, Data("{}".utf8))
+        }
+
+        let client = try KnuBaseSyncClient(
+            config: KnuBaseSyncConfig(
+                baseURL: baseURL,
+                tenantId: "t1",
+                deviceId: "loop-guard-device",
+                deviceBootId: "boot-1",
+                table: "tools",
+                apiKey: "kb_pub_loop"
+            ),
+            store: InMemorySyncStore(),
+            session: makeMockSession()
+        )
+
+        do {
+            _ = try await client.syncWithResyncRecovery()
+            XCTFail("Expected invalidResponse for non-advancing pull cursor")
+        } catch let KnuBaseSyncError.invalidResponse(msg) {
+            XCTAssertTrue(msg.contains("without advancing cursor"), "Unexpected error: \(msg)")
+        }
+        XCTAssertLessThanOrEqual(pullAttempts, 2, "Pull loop must fail closed immediately on stuck cursor")
+
+        do {
+            _ = try await client.bootstrapSnapshot(tables: ["tools"])
+            XCTFail("Expected invalidResponse for non-advancing snapshot next_cursor")
+        } catch let KnuBaseSyncError.invalidResponse(msg) {
+            XCTAssertTrue(msg.contains("non-advancing next_cursor"), "Unexpected error: \(msg)")
+        }
+        XCTAssertLessThanOrEqual(snapshotAttempts, 2, "Snapshot loop must fail closed immediately on stuck token")
+    }
+
+    func testP1_4OpenAPIWireToleranceNullPayloadAndOmittedOptionalFields() throws {
+        let deleteChangeJSON = """
+        {
+          "revision_id": 11,
+          "tx_id": 200,
+          "table_name": "tools",
+          "record_id": "10000000-0000-0000-0000-000000000009",
+          "op": "delete",
+          "payload": null
+        }
+        """
+        let decodedDelete = try JSONDecoder().decode(SyncChange.self, from: Data(deleteChangeJSON.utf8))
+        XCTAssertEqual(decodedDelete.recordStatus, "deleted")
+        XCTAssertEqual(decodedDelete.payload, [:])
+
+        let insertChangeJSON = """
+        {
+          "revision_id": 12,
+          "tx_id": 201,
+          "table_name": "tools",
+          "record_id": "10000000-0000-0000-0000-000000000010",
+          "op": "insert"
+        }
+        """
+        let decodedInsert = try JSONDecoder().decode(SyncChange.self, from: Data(insertChangeJSON.utf8))
+        XCTAssertEqual(decodedInsert.recordStatus, "active")
+        XCTAssertEqual(decodedInsert.payload, [:])
+
+        let snapRowJSON = """
+        {
+          "table_name": "tools",
+          "record_id": "10000000-0000-0000-0000-000000000011",
+          "record_status": "deleted",
+          "payload": null
+        }
+        """
+        let decodedRow = try JSONDecoder().decode(SyncSnapshotRow.self, from: Data(snapRowJSON.utf8))
+        XCTAssertEqual(decodedRow.revisionId, 0)
+        XCTAssertEqual(decodedRow.txId, 0)
+        XCTAssertEqual(decodedRow.payload, [:])
+    }
+
+    func testP2_1BaseURLCleartextHTTPAndTenantIDValidation() throws {
+        let store = InMemorySyncStore()
+
+        // Negative: cleartext remote http:// rejected
+        XCTAssertThrowsError(
+            try KnuBaseSyncClient(
+                config: KnuBaseSyncConfig(
+                    baseURL: URL(string: "http://api.example.com")!,
+                    tenantId: "t1",
+                    deviceId: "dev-1"
+                ),
+                store: store
+            )
+        ) { err in
+            guard case KnuBaseSyncError.invalidConfiguration = err else {
+                XCTFail("Expected invalidConfiguration for remote http://, got \(err)")
+                return
+            }
+        }
+
+        // Negative: whitespace-only tenantId rejected
+        XCTAssertThrowsError(
+            try KnuBaseSyncClient(
+                config: KnuBaseSyncConfig(
+                    baseURL: URL(string: "https://api.example.com")!,
+                    tenantId: "   \t\n ",
+                    deviceId: "dev-1"
+                ),
+                store: store
+            )
+        ) { err in
+            guard case KnuBaseSyncError.invalidConfiguration = err else {
+                XCTFail("Expected invalidConfiguration for whitespace tenantId, got \(err)")
+                return
+            }
+        }
+
+        // Positive: loopback http://localhost and http://127.0.0.1 accepted
+        _ = try KnuBaseSyncClient(
+            config: KnuBaseSyncConfig(
+                baseURL: URL(string: "http://localhost:8080")!,
+                tenantId: "t1",
+                deviceId: "dev-1"
+            ),
+            store: store
+        )
+        _ = try KnuBaseSyncClient(
+            config: KnuBaseSyncConfig(
+                baseURL: URL(string: "http://127.0.0.1:8080")!,
+                tenantId: "t1",
+                deviceId: "dev-1"
+            ),
+            store: store
+        )
+    }
+
+    func testP2_2AtomicSwapSamePathThrowsInvalidSQLCipherPath() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("knubase-samepath-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let dbURL = tmpDir.appendingPathComponent("live.db")
+        try Data("sqlite".utf8).write(to: dbURL)
+
+        XCTAssertThrowsError(try atomicSwapSQLiteDatabase(stagingURL: dbURL, liveURL: dbURL)) { err in
+            guard case KnuBaseSyncError.invalidSQLCipherPath = err else {
+                XCTFail("Expected invalidSQLCipherPath for same-path swap, got \(err)")
+                return
+            }
+        }
+    }
 }
