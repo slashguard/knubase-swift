@@ -1,0 +1,39 @@
+name: Swift Package CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+# Zero default permissions at workflow scope; each job declares least privilege.
+permissions: {}
+
+concurrency:
+  group: knubase-swift-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  swift-test:
+    name: Swift Build & Strict-Concurrency Tests
+    runs-on: macos-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Validate Package.swift and run swift test (strict concurrency)
+        shell: bash
+        run: |
+          set -euo pipefail
+          swift --version
+          swift package dump-package >/dev/null
+          swift build -Xswiftc -strict-concurrency=complete
+          swift test -Xswiftc -strict-concurrency=complete
