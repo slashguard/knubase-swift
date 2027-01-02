@@ -1,6 +1,6 @@
-# KnuBase iOS Offline-First Sync & SQLCipher SDK (Swift)
+# KnuBase iOS, macOS & Linux Offline-First Sync & SQLCipher SDK (Swift)
 
-Zero-dependency Swift (`async/await` + `Security` + `URLSession`) SDK for iOS and macOS apps syncing offline with KnuBase (`POST /v1/sync/push` & `GET /v1/sync/pull`).
+Zero-dependency Swift 6 (`async/await` + `URLSession` + `FoundationNetworking` on Linux) SDK for iOS, macOS, and Linux apps calling KnuBase (`GET /v1/health`, `POST /v1/rpc/{name}`, `/v1/app/auth/*`, `POST /v1/sync/push`, `GET /v1/sync/pull`, `GET /v1/sync/snapshot`).
 
 ## Key Capabilities
 
@@ -43,8 +43,12 @@ func syncFieldScanner(
         store: store
     )
 
-    // 2b. Sign in a hosted project end-user (/v1/app/auth/*):
+    // 2b. Check server health, sign in a hosted project end-user (/v1/app/auth/*), and invoke an allowlisted RPC:
+    let health = try await client.health()
+    _ = health
     _ = try await client.appAuthLogin(email: "crew@itsware.example", password: "correct-horse-battery-staple")
+    let tasks = try await client.rpc(name: "list_tasks_v1", args: ["p_limit": .int(25)])
+    _ = tasks
 
     // 3. Generate monotonic RFC 9562 UUIDv7 IDs and include naturalKey for canonical server merge.
     let recordId = generateUUIDv7()
@@ -145,7 +149,9 @@ func syncFieldScanner(
 
 ## Installation (Swift Package Manager)
 
-Add `KnuBaseSync` to your `Package.swift` dependencies (iOS 15+ / macOS 12+, Swift 5.9+):
+Add `KnuBaseSync` to your `Package.swift` dependencies (iOS 15+ / macOS 12+ / Linux Swift 6, Swift 5.9+):
+
+> **Linux support note:** SwiftPM's `platforms:` manifest array only accepts Apple OS minimum-deployment enums (`.iOS`, `.macOS`, etc.). Linux is natively supported by SwiftPM without a `platforms:` entry and is verified in CI under `swift:6.0` using `FoundationNetworking`.
 
 ```swift
 // swift-tools-version: 5.9
@@ -155,7 +161,7 @@ let package = Package(
     name: "MyFieldApp",
     platforms: [.iOS(.v15), .macOS(.v12)],
     dependencies: [
-        .package(url: "https://github.com/slashguard/knubase-swift.git", from: "0.1.2"),
+        .package(url: "https://github.com/slashguard/knubase-swift.git", from: "0.1.3"),
     ],
     targets: [
         .target(

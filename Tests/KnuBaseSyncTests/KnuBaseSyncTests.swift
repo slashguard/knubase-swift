@@ -830,4 +830,129 @@ final class KnuBaseSyncTests: XCTestCase {
         )
         XCTAssertEqual(AppAuthStubProtocol.seenProjectHeaders, Array(repeating: "knuware", count: 6))
     }
+
+    func testP2_05HealthAndRpcObjectArrayHeadersAndFailClosedValidation() async throws {
+        let store = InMemorySyncStore()
+        let baseURL = URL(string: "https://api.knubase.com")!
+
+        final class CaptureBox: @unchecked Sendable {
+            var methods: [String] = []
+            var paths: [String] = []
+            var projectHeaders: [String] = []
+            var authHeaders: [String] = []
+            var apiKeyHeaders: [String] = []
+            var bodies: [Data] = []
+        }
+        let box = CaptureBox()
+
+        SPMMockURLProtocol.handler = { req in
+            let url = req.url!
+            let path = url.path
+            box.methods.append(req.httpMethod ?? "")
+            box.paths.append(path)
+            box.projectHeaders.append(req.value(forHTTPHeaderField: "X-KnuBase-Project") ?? "")
+            box.authHeaders.append(req.value(forHTTPHeaderField: "Authorization") ?? "")
+            box.apiKeyHeaders.append(req.value(forHTTPHeaderField: "X-API-Key") ?? "")
+
+            var bodyData = req.httpBody ?? Data()
+            if bodyData.isEmpty, let stream = req.httpBodyStream {
+                stream.open()
+                defer { stream.close() }
+                var buf = [UInt8](repeating: 0, count: 4096)
+                while stream.hasBytesAvailable {
+                    let read = stream.read(&buf, maxLength: buf.count)
+                    if read > 0 { bodyData.append(contentsOf: buf[0..<read]) } else { break }
+                }
+            }
+            box.bodies.append(bodyData)
+
+            func jsonResp(_ status: Int, _ body: String) -> (HTTPURLResponse, Data) {
+                let resp = HTTPURLResponse(
+                    url: url,
+                    statusCode: status,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: ["Content-Type": "application/json"]
+                )!
+                return (resp, Data(body.utf8))
+            }
+
+            switch path {
+            case "/v1/health":
+                return jsonResp(200, #"{"status":"ok","service":"knubase","postgrest_shim_enabled":false}"#)
+            case "/v1/rpc/create_task_v1":
+                return jsonResp(200, #"{"id":"task-1","ok":true}"#)
+            case "/v1/rpc/list_tasks_v1":
+                return jsonResp(200, #"[{"id":"task-1"},{"id":"task-2"}]"#)
+            case "/v1/rpc/error_rpc_v1":
+                return jsonResp(403, #"{"title":"Forbidden","detail":"insufficient role"}"#)
+            default:
+                return jsonResp(404, #"{"error":"not_found"}"#)
+            }
+        }
+
+        let client = try KnuBaseSyncClient(
+            config: KnuBaseSyncConfig(
+                baseURL: baseURL,
+                tenantId: "t1",
+                deviceId: "ios-p205-1",
+                apiKey: "kb_pub_p205",
+                accessToken: "kb_app_sess_p205",
+                projectSlug: "harbor-desk"
+            ),
+            store: store,
+            session: makeMockSession()
+        )
+
+        // 1. health() -> GET /v1/health
+        let h = try await client.health()
+        XCTAssertEqual(h["status"], .string("ok"))
+        XCTAssertEqual(h["postgrest_shim_enabled"], .bool(false))
+
+        // 2. rpc() object response + JSON body verification
+        let created = try await client.rpc(
+            name: "create_task_v1",
+            args: [
+                "p_title": .string("Inspect deck"),
+                "p_priority": .int(2),
+                "p_tags": .array([.string("ops"), .string("mobile")]),
+            ]
+        )
+        XCTAssertEqual(created, .object(["id": .string("task-1"), "ok": .bool(true)]))
+        let decodedArgs = try JSONDecoder().decode([String: JSONValue].self, from: box.bodies[1])
+        XCTAssertEqual(decodedArgs["p_title"], .string("Inspect deck"))
+        XCTAssertEqual(decodedArgs["p_priority"], .int(2))
+
+        // 3. rpc() JSON array response
+        let listed = try await client.rpc(name: "list_tasks_v1")
+        XCTAssertEqual(
+            listed,
+            .array([.object(["id": .string("task-1")]), .object(["id": .string("task-2")])])
+        )
+
+        // 4. Verify headers across all calls
+        XCTAssertEqual(box.methods, ["GET", "POST", "POST"])
+        XCTAssertEqual(box.paths, ["/v1/health", "/v1/rpc/create_task_v1", "/v1/rpc/list_tasks_v1"])
+        XCTAssertEqual(box.projectHeaders, ["harbor-desk", "harbor-desk", "harbor-desk"])
+        XCTAssertEqual(box.authHeaders, ["Bearer kb_app_sess_p205", "Bearer kb_app_sess_p205", "Bearer kb_app_sess_p205"])
+        XCTAssertEqual(box.apiKeyHeaders, ["kb_pub_p205", "kb_pub_p205", "kb_pub_p205"])
+
+        // 5. RFC 7807 error detail propagation
+        do {
+            _ = try await client.rpc(name: "error_rpc_v1")
+            XCTFail("Expected apiError for 403 RPC")
+        } catch KnuBaseSyncError.apiError(let statusCode, let message) {
+            XCTAssertEqual(statusCode, 403)
+            XCTAssertEqual(message, "insufficient role")
+        }
+
+        // 6. Negative controls: invalid RPC names fail closed before network
+        for bad in ["", "../evil", "a/b", "bad name"] {
+            do {
+                _ = try await client.rpc(name: bad)
+                XCTFail("Expected invalidConfiguration for RPC name: \(bad)")
+            } catch KnuBaseSyncError.invalidConfiguration {
+                // expected
+            }
+        }
+    }
 }
