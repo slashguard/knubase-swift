@@ -3,6 +3,8 @@ import PackageDescription
 
 let package = Package(
     name: "KnuBaseSync",
+    // SwiftPM's `platforms:` declaration only accepts Apple OS minimum-deployment enums;
+    // Linux (tested in CI on `swift:6.0`) is supported natively by SwiftPM without a `platforms:` entry.
     platforms: [
         .iOS(.v15),
         .macOS(.v12),

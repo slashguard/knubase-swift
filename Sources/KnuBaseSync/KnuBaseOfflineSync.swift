@@ -1852,11 +1852,22 @@ public struct KnuBaseSyncConfig: Sendable {
 
 private struct ErrorEnvelope: Decodable {
     let error: String?
+    let detail: String?
+    let title: String?
     let minValidCursorXID: Int64?
 
     enum CodingKeys: String, CodingKey {
         case error
+        case detail
+        case title
         case minValidCursorXID = "min_valid_cursor_xid"
+    }
+
+    var resolvedMessage: String? {
+        if let d = detail?.trimmingCharacters(in: .whitespacesAndNewlines), !d.isEmpty { return d }
+        if let e = error?.trimmingCharacters(in: .whitespacesAndNewlines), !e.isEmpty { return e }
+        if let t = title?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty { return t }
+        return nil
     }
 }
 
@@ -2487,6 +2498,92 @@ public actor KnuBaseSyncClient {
         if let contentType {
             request.setValue(contentType, forHTTPHeaderField: "Content-Type")
         }
+    }
+
+    // MARK: - Health & Allowlisted Blueprint RPC (/v1/health, /v1/rpc/{name})
+
+    /// Checks KnuBase server health (`GET /v1/health`).
+    public func health() async throws -> [String: JSONValue] {
+        guard let url = URL(string: "\(baseURLString)/v1/health") else {
+            throw KnuBaseSyncError.invalidConfiguration("Invalid health URL: \(baseURLString)/v1/health")
+        }
+        var req = URLRequest(url: url, timeoutInterval: requestTimeout)
+        req.httpMethod = "GET"
+        applyHeaders(to: &req, contentType: nil)
+
+        let (data, response) = try await session.data(for: req, delegate: Self.redirectBlocker)
+        guard let http = response as? HTTPURLResponse else {
+            throw KnuBaseSyncError.invalidResponse("Non-HTTP response")
+        }
+        if (300...399).contains(http.statusCode) {
+            throw KnuBaseSyncError.apiError(
+                statusCode: http.statusCode,
+                message: "Refusing HTTP redirect to protect credentials"
+            )
+        }
+        guard data.count <= KnuBaseSyncConstants.maxPullResponseBytes else {
+            throw KnuBaseSyncError.invalidResponse("Health response exceeded max size")
+        }
+        guard (200...299).contains(http.statusCode) else {
+            let env = try? decoder.decode(ErrorEnvelope.self, from: data)
+            throw KnuBaseSyncError.apiError(
+                statusCode: http.statusCode,
+                message: env?.resolvedMessage ?? HTTPURLResponse.localizedString(forStatusCode: http.statusCode)
+            )
+        }
+        if data.isEmpty {
+            return [:]
+        }
+        return try decoder.decode([String: JSONValue].self, from: data)
+    }
+
+    /// Invokes an allowlisted KnuBase Blueprint RPC (`POST /v1/rpc/{name}`), forwarding
+    /// `X-KnuBase-Project`, `X-Tenant-Slug`, and bearer session/API key credentials.
+    public func rpc(
+        name: String,
+        args: [String: JSONValue] = [:]
+    ) async throws -> JSONValue {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.contains(".."),
+              !trimmed.contains("/"),
+              !trimmed.contains("\\"),
+              isSafeTableName(trimmed) else {
+            throw KnuBaseSyncError.invalidConfiguration("Invalid RPC function name: \(name)")
+        }
+        guard let encodedName = trimmed.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+              let url = URL(string: "\(baseURLString)/v1/rpc/\(encodedName)") else {
+            throw KnuBaseSyncError.invalidConfiguration("Invalid RPC URL for \(name)")
+        }
+        var req = URLRequest(url: url, timeoutInterval: requestTimeout)
+        req.httpMethod = "POST"
+        applyHeaders(to: &req, contentType: "application/json")
+        req.httpBody = try encoder.encode(args)
+
+        let (data, response) = try await session.data(for: req, delegate: Self.redirectBlocker)
+        guard let http = response as? HTTPURLResponse else {
+            throw KnuBaseSyncError.invalidResponse("Non-HTTP response")
+        }
+        if (300...399).contains(http.statusCode) {
+            throw KnuBaseSyncError.apiError(
+                statusCode: http.statusCode,
+                message: "Refusing HTTP redirect to protect credentials"
+            )
+        }
+        guard data.count <= KnuBaseSyncConstants.maxPullResponseBytes else {
+            throw KnuBaseSyncError.invalidResponse("RPC response exceeded max size")
+        }
+        guard (200...299).contains(http.statusCode) else {
+            let env = try? decoder.decode(ErrorEnvelope.self, from: data)
+            throw KnuBaseSyncError.apiError(
+                statusCode: http.statusCode,
+                message: env?.resolvedMessage ?? HTTPURLResponse.localizedString(forStatusCode: http.statusCode)
+            )
+        }
+        if data.isEmpty {
+            return .null
+        }
+        return try decoder.decode(JSONValue.self, from: data)
     }
 
     // MARK: - Hosted Project End-User Auth (/v1/app/auth/*)
