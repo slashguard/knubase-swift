@@ -1,5 +1,10 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
+#if canImport(Security)
 import Security
+#endif
 
 /// KnuBase Offline-First Sync & SQLCipher SDK for iOS / macOS (Swift).
 ///
@@ -113,8 +118,15 @@ private final class MonotonicUUIDv7Generator: @unchecked Sendable {
 
     func next() -> String {
         var rb = [UInt8](repeating: 0, count: 10)
+        #if canImport(Security)
         let status = SecRandomCopyBytes(kSecRandomDefault, rb.count, &rb)
         precondition(status == errSecSuccess, "SecRandomCopyBytes failed with OSStatus \(status)")
+        #else
+        var rng = SystemRandomNumberGenerator()
+        for i in 0..<rb.count {
+            rb[i] = UInt8.random(in: 0...255, using: &rng)
+        }
+        #endif
 
         let rawNow = Date().timeIntervalSince1970 * 1000.0
         let nowMs: UInt64 = rawNow > 0 ? UInt64(rawNow) : 0
@@ -1796,6 +1808,7 @@ public struct KnuBaseSyncConfig: Sendable {
     public var apiKey: String?
     public var accessToken: String?
     public var tenantSlug: String?
+    public var projectSlug: String?
     public var headers: [String: String]
     public var pushBatchSize: Int
     public var pullLimit: Int
@@ -1812,6 +1825,7 @@ public struct KnuBaseSyncConfig: Sendable {
         apiKey: String? = nil,
         accessToken: String? = nil,
         tenantSlug: String? = nil,
+        projectSlug: String? = nil,
         headers: [String: String] = [:],
         pushBatchSize: Int = KnuBaseSyncConstants.maxSyncPushBatchSize,
         pullLimit: Int = KnuBaseSyncConstants.defaultSyncPullLimit,
@@ -1827,6 +1841,7 @@ public struct KnuBaseSyncConfig: Sendable {
         self.apiKey = apiKey
         self.accessToken = accessToken
         self.tenantSlug = tenantSlug
+        self.projectSlug = projectSlug
         self.headers = headers
         self.pushBatchSize = pushBatchSize
         self.pullLimit = pullLimit
@@ -1846,6 +1861,18 @@ private struct ErrorEnvelope: Decodable {
 }
 
 /// Offline-First KnuBase Sync Client for iOS / macOS (`async/await` `URLSession`).
+private final class KnuBaseRedirectBlocker: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+}
+
 private func isLoopbackHost(_ host: String?) -> Bool {
     guard let raw = host?.lowercased() else { return false }
     let normalized = raw.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
@@ -1865,6 +1892,7 @@ public actor KnuBaseSyncClient {
     private let apiKey: String?
     private var accessToken: String?
     private let tenantSlug: String?
+    private let projectSlug: String?
     private let staticHeaders: [String: String]
     private let pushBatchSize: Int
     private let pullLimit: Int
@@ -1874,6 +1902,8 @@ public actor KnuBaseSyncClient {
     private let onConflict: (@Sendable (SyncConflictEvent) async -> Void)?
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
+
+    private static let redirectBlocker = KnuBaseRedirectBlocker()
 
     private let startedUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
 
@@ -1901,11 +1931,19 @@ public actor KnuBaseSyncClient {
         if let k = config.apiKey, hasControlChars(k) {
             throw KnuBaseSyncError.invalidConfiguration("apiKey contains control characters")
         }
+        if let k = config.apiKey?.trimmingCharacters(in: .whitespacesAndNewlines), k.hasPrefix("kb_sec_") {
+            throw KnuBaseSyncError.invalidConfiguration(
+                "Secret API keys (kb_sec_*) are forbidden in iOS/Swift clients; use a publishable kb_pub_* key with user session tokens instead"
+            )
+        }
         if let t = config.accessToken, hasControlChars(t) {
             throw KnuBaseSyncError.invalidConfiguration("accessToken contains control characters")
         }
         if let s = config.tenantSlug, hasControlChars(s) {
             throw KnuBaseSyncError.invalidConfiguration("tenantSlug contains control characters")
+        }
+        if let p = config.projectSlug, hasControlChars(p) {
+            throw KnuBaseSyncError.invalidConfiguration("projectSlug contains control characters")
         }
         for (k, v) in config.headers {
             if hasControlChars(k) || hasControlChars(v) {
@@ -1923,6 +1961,7 @@ public actor KnuBaseSyncClient {
         self.apiKey = config.apiKey?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.accessToken = config.accessToken?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.tenantSlug = config.tenantSlug?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.projectSlug = config.projectSlug?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.staticHeaders = config.headers
         self.pushBatchSize = (1...KnuBaseSyncConstants.maxSyncPushBatchSize).contains(config.pushBatchSize)
             ? config.pushBatchSize
@@ -2001,9 +2040,15 @@ public actor KnuBaseSyncClient {
         applyHeaders(to: &req, contentType: "application/json")
         req.httpBody = try encoder.encode(requestBody)
 
-        let (data, response) = try await session.data(for: req)
+        let (data, response) = try await session.data(for: req, delegate: Self.redirectBlocker)
         guard let http = response as? HTTPURLResponse else {
             throw KnuBaseSyncError.invalidResponse("Non-HTTP response")
+        }
+        if (300...399).contains(http.statusCode) {
+            throw KnuBaseSyncError.apiError(
+                statusCode: http.statusCode,
+                message: "Refusing HTTP redirect to protect credentials"
+            )
         }
         guard data.count <= KnuBaseSyncConstants.maxPushResponseBytes else {
             throw KnuBaseSyncError.invalidResponse("Push response exceeded max size")
@@ -2057,9 +2102,15 @@ public actor KnuBaseSyncClient {
         req.httpMethod = "GET"
         applyHeaders(to: &req, contentType: nil)
 
-        let (data, response) = try await session.data(for: req)
+        let (data, response) = try await session.data(for: req, delegate: Self.redirectBlocker)
         guard let http = response as? HTTPURLResponse else {
             throw KnuBaseSyncError.invalidResponse("Non-HTTP response")
+        }
+        if (300...399).contains(http.statusCode) {
+            throw KnuBaseSyncError.apiError(
+                statusCode: http.statusCode,
+                message: "Refusing HTTP redirect to protect credentials"
+            )
         }
         guard data.count <= KnuBaseSyncConstants.maxPullResponseBytes else {
             throw KnuBaseSyncError.invalidResponse("Pull response exceeded max size")
@@ -2141,9 +2192,15 @@ public actor KnuBaseSyncClient {
         req.httpMethod = "GET"
         applyHeaders(to: &req, contentType: nil)
 
-        let (data, response) = try await session.data(for: req)
+        let (data, response) = try await session.data(for: req, delegate: Self.redirectBlocker)
         guard let http = response as? HTTPURLResponse else {
             throw KnuBaseSyncError.invalidResponse("Non-HTTP response")
+        }
+        if (300...399).contains(http.statusCode) {
+            throw KnuBaseSyncError.apiError(
+                statusCode: http.statusCode,
+                message: "Refusing HTTP redirect to protect credentials"
+            )
         }
         guard data.count <= KnuBaseSyncConstants.maxPullResponseBytes else {
             throw KnuBaseSyncError.invalidResponse("Snapshot response exceeded max size")
@@ -2424,8 +2481,143 @@ public actor KnuBaseSyncClient {
         if let tenantSlug, !tenantSlug.isEmpty {
             request.setValue(tenantSlug, forHTTPHeaderField: "X-Tenant-Slug")
         }
+        if let projectSlug, !projectSlug.isEmpty {
+            request.setValue(projectSlug, forHTTPHeaderField: "X-KnuBase-Project")
+        }
         if let contentType {
             request.setValue(contentType, forHTTPHeaderField: "Content-Type")
         }
+    }
+
+    // MARK: - Hosted Project End-User Auth (/v1/app/auth/*)
+
+    private func appAuthRequest(
+        method: String,
+        path: String,
+        body: [String: Any]? = nil
+    ) async throws -> [String: Any] {
+        guard let url = URL(string: "\(baseURLString)\(path)") else {
+            throw KnuBaseSyncError.invalidConfiguration("Invalid appAuth URL: \(baseURLString)\(path)")
+        }
+        var req = URLRequest(url: url, timeoutInterval: requestTimeout)
+        req.httpMethod = method
+        if let body {
+            applyHeaders(to: &req, contentType: "application/json")
+            req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        } else {
+            applyHeaders(to: &req, contentType: nil)
+        }
+
+        let (data, response) = try await session.data(for: req, delegate: Self.redirectBlocker)
+        guard let http = response as? HTTPURLResponse else {
+            throw KnuBaseSyncError.invalidResponse("Non-HTTP response")
+        }
+        if (300...399).contains(http.statusCode) {
+            throw KnuBaseSyncError.apiError(
+                statusCode: http.statusCode,
+                message: "Refusing HTTP redirect to protect credentials"
+            )
+        }
+        guard (200...299).contains(http.statusCode) else {
+            let env = try? decoder.decode(ErrorEnvelope.self, from: data)
+            throw KnuBaseSyncError.apiError(
+                statusCode: http.statusCode,
+                message: env?.error ?? HTTPURLResponse.localizedString(forStatusCode: http.statusCode)
+            )
+        }
+        if data.isEmpty {
+            return [:]
+        }
+        guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw KnuBaseSyncError.invalidResponse("Expected JSON object from \(path)")
+        }
+        return obj
+    }
+
+    public func appAuthSignUp(
+        email: String,
+        password: String,
+        displayName: String? = nil,
+        projectSlug overrideProjectSlug: String? = nil,
+        ttlSeconds: Int? = nil
+    ) async throws -> [String: Any] {
+        var payload: [String: Any] = ["email": email, "password": password]
+        if let displayName, !displayName.isEmpty {
+            payload["display_name"] = displayName
+        }
+        if let slug = overrideProjectSlug?.trimmingCharacters(in: .whitespacesAndNewlines) ?? projectSlug, !slug.isEmpty {
+            payload["project_slug"] = slug
+        }
+        if let ttlSeconds {
+            payload["ttl_seconds"] = ttlSeconds
+        }
+        let res = try await appAuthRequest(method: "POST", path: "/v1/app/auth/signup", body: payload)
+        if let tok = (res["access_token"] as? String) ?? (res["token"] as? String), !tok.isEmpty {
+            try setAccessToken(tok)
+        }
+        return res
+    }
+
+    public func appAuthLogin(
+        email: String,
+        password: String,
+        projectSlug overrideProjectSlug: String? = nil,
+        ttlSeconds: Int? = nil
+    ) async throws -> [String: Any] {
+        var payload: [String: Any] = ["email": email, "password": password]
+        if let slug = overrideProjectSlug?.trimmingCharacters(in: .whitespacesAndNewlines) ?? projectSlug, !slug.isEmpty {
+            payload["project_slug"] = slug
+        }
+        if let ttlSeconds {
+            payload["ttl_seconds"] = ttlSeconds
+        }
+        let res = try await appAuthRequest(method: "POST", path: "/v1/app/auth/login", body: payload)
+        if let tok = (res["access_token"] as? String) ?? (res["token"] as? String), !tok.isEmpty {
+            try setAccessToken(tok)
+        }
+        return res
+    }
+
+    public func appAuthSession() async throws -> [String: Any] {
+        try await appAuthRequest(method: "GET", path: "/v1/app/auth/session")
+    }
+
+    public func appAuthMe() async throws -> [String: Any] {
+        try await appAuthRequest(method: "GET", path: "/v1/app/auth/me")
+    }
+
+    public func appAuthRefresh(
+        refreshToken: String,
+        projectSlug overrideProjectSlug: String? = nil,
+        ttlSeconds: Int? = nil
+    ) async throws -> [String: Any] {
+        let trimmed = refreshToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !hasControlChars(trimmed) else {
+            throw KnuBaseSyncError.invalidConfiguration("refreshToken is invalid")
+        }
+        var payload: [String: Any] = ["refresh_token": trimmed]
+        if let slug = overrideProjectSlug?.trimmingCharacters(in: .whitespacesAndNewlines) ?? projectSlug, !slug.isEmpty {
+            payload["project_slug"] = slug
+        }
+        if let ttlSeconds {
+            payload["ttl_seconds"] = ttlSeconds
+        }
+        let res = try await appAuthRequest(method: "POST", path: "/v1/app/auth/refresh", body: payload)
+        if let tok = (res["access_token"] as? String) ?? (res["token"] as? String), !tok.isEmpty {
+            try setAccessToken(tok)
+        }
+        return res
+    }
+
+    public func appAuthLogout(refreshToken: String? = nil) async throws -> [String: Any] {
+        var payload: [String: Any] = [:]
+        if let rt = refreshToken?.trimmingCharacters(in: .whitespacesAndNewlines), !rt.isEmpty {
+            if hasControlChars(rt) {
+                throw KnuBaseSyncError.invalidConfiguration("refreshToken contains control characters")
+            }
+            payload["refresh_token"] = rt
+        }
+        defer { accessToken = nil }
+        return try await appAuthRequest(method: "POST", path: "/v1/app/auth/logout", body: payload)
     }
 }
