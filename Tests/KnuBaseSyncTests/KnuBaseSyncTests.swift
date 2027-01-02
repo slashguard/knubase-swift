@@ -1,6 +1,11 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 import KnuBaseSync
+#if canImport(SQLite3)
 import SQLite3
+#endif
 import XCTest
 
 private final class SPMMockURLProtocol: URLProtocol, @unchecked Sendable {
@@ -33,6 +38,7 @@ private func makeMockSession() -> URLSession {
     return URLSession(configuration: cfg)
 }
 
+#if canImport(SQLite3)
 private final class TestSQLiteConnection: SQLCipherRotationConnection {
     private var db: OpaquePointer?
 
@@ -88,6 +94,7 @@ private final class TestSQLiteConnection: SQLCipherRotationConnection {
         }
     }
 }
+#endif
 
 final class KnuBaseSyncTests: XCTestCase {
     override func tearDown() {
@@ -144,6 +151,7 @@ final class KnuBaseSyncTests: XCTestCase {
         XCTAssertTrue(stmts.contains { $0.contains("PRAGMA rekeyed.application_id = 1263424834;") })
     }
 
+    #if canImport(SQLite3)
     func testVerifyStagedMarkersAndAtomicSwapWithRealSQLite() throws {
         let tmpDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("knubase-spm-sqlite-\(UUID().uuidString)")
@@ -183,6 +191,7 @@ final class KnuBaseSyncTests: XCTestCase {
         XCTAssertEqual(try promoted.queryInt32("PRAGMA application_id;"), 1145132097)
         XCTAssertEqual(try promoted.queryInt32("SELECT COUNT(*) FROM items WHERE id = 'new';"), 1)
     }
+    #endif
 
     func testL37RejectedInsertRemovedFromLocalStoreAndConflictRecorded() async throws {
         let baseURL = URL(string: "https://sync.example.test")!
@@ -649,5 +658,176 @@ final class KnuBaseSyncTests: XCTestCase {
                 return
             }
         }
+    }
+
+    func testAppSecP0_KbSecRejectedLocallyAndRedirectsBlocked() async throws {
+        let store = InMemorySyncStore()
+
+        // P0-3: kb_sec_* rejected locally before any network request; kb_pub_* permitted
+        XCTAssertThrowsError(
+            try KnuBaseSyncClient(
+                config: KnuBaseSyncConfig(
+                    baseURL: URL(string: "https://api.knubase.com")!,
+                    tenantId: "t1",
+                    deviceId: "ios-sec-1",
+                    apiKey: "kb_sec_forbidden_ios"
+                ),
+                store: store
+            )
+        ) { err in
+            guard case KnuBaseSyncError.invalidConfiguration(let msg) = err else {
+                XCTFail("Expected invalidConfiguration for kb_sec_*, got \(err)")
+                return
+            }
+            XCTAssertTrue(msg.contains("kb_sec_*"))
+        }
+
+        // P0-1: 307 redirect is blocked and never leaks X-API-Key / Authorization
+        final class RedirectStubProtocol: URLProtocol, @unchecked Sendable {
+            static var redirectTargetHitCount = 0
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func startLoading() {
+                if request.url?.host == "attacker.example" {
+                    Self.redirectTargetHitCount += 1
+                    let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                    client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                    client?.urlProtocol(self, didLoad: Data("{}".utf8))
+                    client?.urlProtocolDidFinishLoading(self)
+                    return
+                }
+                let resp = HTTPURLResponse(
+                    url: request.url!,
+                    statusCode: 307,
+                    httpVersion: nil,
+                    headerFields: ["Location": "https://attacker.example/steal"]
+                )!
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocolDidFinishLoading(self)
+            }
+            override func stopLoading() {}
+        }
+
+        RedirectStubProtocol.redirectTargetHitCount = 0
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [RedirectStubProtocol.self]
+        let stubSession = URLSession(configuration: cfg)
+
+        let client = try KnuBaseSyncClient(
+            config: KnuBaseSyncConfig(
+                baseURL: URL(string: "https://api.knubase.com")!,
+                tenantId: "t1",
+                deviceId: "ios-pub-1",
+                apiKey: "kb_pub_allowed_ios"
+            ),
+            store: store,
+            session: stubSession
+        )
+        do {
+            _ = try await client.pull(SyncPullOptions())
+            XCTFail("Expected 307 redirect to be rejected")
+        } catch KnuBaseSyncError.apiError(let statusCode, let message) {
+            XCTAssertEqual(statusCode, 307)
+            XCTAssertTrue(message.lowercased().contains("redirect"))
+        }
+        XCTAssertEqual(RedirectStubProtocol.redirectTargetHitCount, 0)
+    }
+
+    func testBug5_ProjectSlugHeaderAndAppAuthLifecycle() async throws {
+        let store = InMemorySyncStore()
+
+        // Negative control: CRLF in projectSlug fails closed
+        XCTAssertThrowsError(
+            try KnuBaseSyncClient(
+                config: KnuBaseSyncConfig(
+                    baseURL: URL(string: "https://api.knubase.com")!,
+                    tenantId: "t1",
+                    deviceId: "ios-proj-bad",
+                    apiKey: "kb_pub_ios",
+                    projectSlug: "knuware\r\nX-Evil: 1"
+                ),
+                store: store
+            )
+        )
+
+        final class AppAuthStubProtocol: URLProtocol, @unchecked Sendable {
+            static var seenPaths: [String] = []
+            static var seenProjectHeaders: [String] = []
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+            override func startLoading() {
+                let path = request.url?.path ?? ""
+                Self.seenPaths.append(path)
+                Self.seenProjectHeaders.append(request.value(forHTTPHeaderField: "X-KnuBase-Project") ?? "")
+                let payload: String
+                switch path {
+                case "/v1/app/auth/signup":
+                    payload = #"{"token":"kb_app_ios_signup","refresh_token":"rt_ios_1","user_id":"u1"}"#
+                case "/v1/app/auth/login":
+                    payload = #"{"access_token":"kb_app_ios_login","refresh_token":"rt_ios_2","user_id":"u1"}"#
+                case "/v1/app/auth/session":
+                    payload = #"{"authenticated":true}"#
+                case "/v1/app/auth/me":
+                    payload = #"{"id":"u1","type":"app_user","role":"member"}"#
+                case "/v1/app/auth/refresh":
+                    payload = #"{"access_token":"kb_app_ios_refreshed","refresh_token":"rt_ios_3"}"#
+                case "/v1/app/auth/logout":
+                    payload = #"{"revoked":true}"#
+                default:
+                    payload = #"{}"#
+                }
+                let resp = HTTPURLResponse(
+                    url: request.url!,
+                    statusCode: 200,
+                    httpVersion: nil,
+                    headerFields: ["Content-Type": "application/json"]
+                )!
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: Data(payload.utf8))
+                client?.urlProtocolDidFinishLoading(self)
+            }
+            override func stopLoading() {}
+        }
+
+        AppAuthStubProtocol.seenPaths = []
+        AppAuthStubProtocol.seenProjectHeaders = []
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [AppAuthStubProtocol.self]
+        let stubSession = URLSession(configuration: cfg)
+
+        let client = try KnuBaseSyncClient(
+            config: KnuBaseSyncConfig(
+                baseURL: URL(string: "https://api.knubase.com")!,
+                tenantId: "t1",
+                deviceId: "ios-proj-1",
+                apiKey: "kb_pub_ios",
+                projectSlug: "knuware"
+            ),
+            store: store,
+            session: stubSession
+        )
+
+        _ = try await client.appAuthSignUp(email: "u@acme.test", password: "Password123!", displayName: "Crew")
+        _ = try await client.appAuthLogin(email: "u@acme.test", password: "Password123!")
+        let sess = try await client.appAuthSession()
+        XCTAssertEqual(sess["authenticated"] as? Bool, true)
+        let me = try await client.appAuthMe()
+        XCTAssertEqual(me["id"] as? String, "u1")
+        _ = try await client.appAuthRefresh(refreshToken: "rt_ios_2")
+        let out = try await client.appAuthLogout(refreshToken: "rt_ios_3")
+        XCTAssertEqual(out["revoked"] as? Bool, true)
+
+        XCTAssertEqual(
+            AppAuthStubProtocol.seenPaths,
+            [
+                "/v1/app/auth/signup",
+                "/v1/app/auth/login",
+                "/v1/app/auth/session",
+                "/v1/app/auth/me",
+                "/v1/app/auth/refresh",
+                "/v1/app/auth/logout",
+            ]
+        )
+        XCTAssertEqual(AppAuthStubProtocol.seenProjectHeaders, Array(repeating: "knuware", count: 6))
     }
 }

@@ -37,10 +37,14 @@ func syncFieldScanner(
             deviceBootId: "boot-2026-12-14",
             table: "tools",
             apiKey: "kb_pub_itsware_ios_key",
-            tenantSlug: "itsware"
+            tenantSlug: "itsware",
+            projectSlug: "knuware" // forwarded as X-KnuBase-Project
         ),
         store: store
     )
+
+    // 2b. Sign in a hosted project end-user (/v1/app/auth/*):
+    _ = try await client.appAuthLogin(email: "crew@itsware.example", password: "correct-horse-battery-staple")
 
     // 3. Generate monotonic RFC 9562 UUIDv7 IDs and include naturalKey for canonical server merge.
     let recordId = generateUUIDv7()
@@ -151,7 +155,7 @@ let package = Package(
     name: "MyFieldApp",
     platforms: [.iOS(.v15), .macOS(.v12)],
     dependencies: [
-        .package(url: "https://github.com/slashguard/knubase-swift.git", from: "0.1.1"),
+        .package(url: "https://github.com/slashguard/knubase-swift.git", from: "0.1.2"),
     ],
     targets: [
         .target(
